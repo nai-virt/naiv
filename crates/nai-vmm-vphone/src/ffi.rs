@@ -14,6 +14,8 @@ pub struct VphoneHvWrapOpaque {
 pub type VphoneExitCb =
     Option<unsafe extern "C" fn(exit_code: c_int, reason: *const c_char, ctx: *mut c_void)>;
 
+pub type VphoneFrameCb = extern "C" fn(frame_seq: u64, width: u32, height: u32, ctx: *mut c_void);
+
 #[repr(C)]
 pub struct NaiVphoneHvParams {
     pub fw_dir: *const c_char,
@@ -87,6 +89,7 @@ extern "C" {
         out: *mut ExportedFrameInfo,
     ) -> c_int;
     pub fn nai_vphone_hv_get_display_size(s: *mut VphoneHvWrapOpaque, w: *mut u32, h: *mut u32);
+    fn nai_vphone_hv_frame_events(s: *mut VphoneHvWrapOpaque, cb: VphoneFrameCb);
     pub fn nai_vphone_hv_get_frame_count(s: *mut VphoneHvWrapOpaque) -> u64;
     pub fn nai_vphone_hv_balloon_configure(
         s: *mut VphoneHvWrapOpaque,
@@ -280,6 +283,10 @@ impl HvSession {
 
     pub fn frame_count(&self) -> u64 {
         unsafe { nai_vphone_hv_get_frame_count(self.ptr) }
+    }
+
+    pub fn watch_frames(&self, cb: VphoneFrameCb) {
+        unsafe { nai_vphone_hv_frame_events(self.ptr, cb) };
     }
 
     pub fn balloon_configure(&self, target_mb: i64, min_mb: i64, auto_mode: i32) -> bool {

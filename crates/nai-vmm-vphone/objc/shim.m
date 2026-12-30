@@ -257,6 +257,9 @@ int nai_vphone_hv_snapshot_save(
 void nai_vphone_hv_get_display_size(nai_vphone_hv_wrap_t *w, uint32_t *out_w, uint32_t *out_h) {
     if (w && w->inner) vphone_hv_session_get_display_size(w->inner, out_w, out_h);
 }
+void nai_vphone_hv_frame_events(nai_vphone_hv_wrap_t *w, vphone_hv_frame_cb cb) {
+    if (w && w->inner) vphone_hv_session_set_frame_callback(w->inner, cb, NULL);
+}
 uint64_t nai_vphone_hv_get_frame_count(nai_vphone_hv_wrap_t *w) {
     return (w && w->inner) ? vphone_hv_session_get_frame_count(w->inner) : 0ULL;
 }
