@@ -46,6 +46,9 @@ typedef struct nai_vphone_hv_params {
     bool external_disk_snapshot;
     vphone_hv_exit_cb on_exit;
     void *on_exit_ctx;
+    void *host_disk_ctx;
+    uint64_t host_disk_size;
+    int (*host_disk_transfer)(void *, uint8_t, uint64_t, void *, uint32_t);
 } nai_vphone_hv_params_t;
 
 typedef struct nai_vphone_frame_info {
@@ -189,6 +192,16 @@ nai_vphone_hv_wrap_t *nai_vphone_hv_create(
         if (err_buf && err_cap) snprintf(err_buf, err_cap, "NAI_VPHONE_DISK_CACHE must be default or compact");
         return NULL;
     }
+#ifdef VPHONE_BLKIO_HOST_API
+    cfg.disk_io.host = (vphone_blkio_host_t){
+        p->host_disk_ctx, p->host_disk_size, p->host_disk_transfer
+    };
+#else
+    if (p->host_disk_transfer) {
+        if (err_buf && err_cap) snprintf(err_buf, err_cap, "host disk requires VPHONE_BLKIO_HOST_API");
+        return NULL;
+    }
+#endif
     cfg.on_exit = p->on_exit;
     cfg.on_exit_ctx = p->on_exit_ctx;
 
