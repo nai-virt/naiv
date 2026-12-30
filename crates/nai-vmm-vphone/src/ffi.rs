@@ -171,6 +171,13 @@ unsafe impl Sync for HvSession {}
 
 impl HvSession {
     pub fn create_and_start(params: &NaiVphoneHvParams) -> Result<Self> {
+        Self::create_and_start_when(params, || Ok(()))
+    }
+
+    pub fn create_and_start_when(
+        params: &NaiVphoneHvParams,
+        before_start: impl FnOnce() -> Result<()>,
+    ) -> Result<Self> {
         let mut err_buf = vec![0 as c_char; 512];
         let raw = unsafe { nai_vphone_hv_create(params, err_buf.as_mut_ptr(), err_buf.len()) };
         if raw.is_null() {
@@ -180,6 +187,10 @@ impl HvSession {
                     .into_owned()
             };
             bail!("nai_vphone_hv_create failed: {msg}");
+        }
+        if let Err(err) = before_start() {
+            unsafe { nai_vphone_hv_destroy(raw) };
+            return Err(err);
         }
         let rc = unsafe { nai_vphone_hv_start(raw) };
         if rc != 0 {

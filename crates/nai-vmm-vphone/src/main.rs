@@ -61,6 +61,7 @@ const SECTOR_SIZE: u32 = 4096;
 fn open_overlaybd_backend(
     cfg: &ResolvedRuntimeConfig,
     rt_handle: &tokio::runtime::Handle,
+    known_local_capacity: Option<u64>,
 ) -> Result<OverlayBdBackend> {
     if cfg.layers.iter().any(|l| is_remote_layer_uri(l)) {
         if let Some(ref sock) = cfg.storaged_sock {
@@ -88,11 +89,14 @@ fn open_overlaybd_backend(
         )
     } else {
         let lowers: Vec<PathBuf> = cfg.layers.iter().map(PathBuf::from).collect();
-        let cap = lowers
-            .first()
-            .map(|p| OverlayBdBackend::probe_layer_virtual_size(p))
-            .transpose()?
-            .unwrap_or(64 << 30);
+        let cap = match known_local_capacity {
+            Some(c) => c,
+            None => lowers
+                .first()
+                .map(|p| OverlayBdBackend::probe_layer_virtual_size(p))
+                .transpose()?
+                .unwrap_or(64 << 30),
+        };
         OverlayBdBackend::create_and_open(
             &cfg.obd_upper_dir,
             &lowers,
@@ -297,12 +301,27 @@ fn main() -> Result<ExitCode> {
         Ok("nbd") | Ok("") | Err(std::env::VarError::NotPresent) => false,
         _ => anyhow::bail!("NAI_VPHONE_DISK_TRANSPORT must be nbd or direct"),
     };
-    let root_disk = Arc::new(open_overlaybd_backend(&cfg, &rt_handle)?);
+    let local_capacity = if cfg.layers.iter().any(|l| is_remote_layer_uri(l)) {
+        None
+    } else {
+        Some(OverlayBdBackend::probe_layer_virtual_size(Path::new(
+            &cfg.layers[0],
+        ))?)
+    };
+    let root_disk_slot = Arc::new(nai_vmm_vphone::host_disk::RootDisk::default());
+    let open_disk = || open_overlaybd_backend(&cfg, &rt_handle, local_capacity);
+    let overlap_open = local_capacity.filter(|_| direct && snapshot_platform_dir.is_some());
+    let disk_capacity = if let Some(cap) = overlap_open {
+        cap
+    } else {
+        root_disk_slot.open(open_disk);
+        root_disk_slot.backend()?.capacity_bytes()
+    };
     let nbd_session = if direct {
         None
     } else {
         let _enter = rt_handle.enter();
-        let nbd_backend: Arc<dyn nai_nbd::NbdBackend> = Arc::clone(&root_disk) as _;
+        let nbd_backend: Arc<dyn nai_nbd::NbdBackend> = Arc::clone(root_disk_slot.backend()?) as _;
         let srv = NbdServer::bind(&short_dir.join("nbd.sock"), "disk", nbd_backend)?;
         if nbd_link.is_symlink() {
             std::fs::remove_file(&nbd_link)?;
@@ -316,7 +335,7 @@ fn main() -> Result<ExitCode> {
 
     // Bring up the policy and network bridge before the guest can send packets.
     let (host_net_fd, vmm_net_fd) = create_dgram_socketpair_4mb()?;
-    let nat = VmUserspaceNat::with_snapshot(dial_sock, cfg.network)?;
+    let nat = VmUserspaceNat::with_snapshot(dial_sock, cfg.network.clone())?;
     if let Some(ref snap_id) = cfg.restore_snapshot_id {
         if let Ok(raw) =
             std::fs::read_to_string(snapshot_store.snapshot_dir(snap_id).join("nat_port"))
@@ -407,11 +426,11 @@ fn main() -> Result<ExitCode> {
         on_exit: Some(on_vmm_exit),
         on_exit_ctx: std::ptr::null_mut(),
         host_disk_ctx: if direct {
-            Arc::as_ptr(&root_disk).cast_mut().cast()
+            Arc::as_ptr(&root_disk_slot).cast_mut().cast()
         } else {
             std::ptr::null_mut()
         },
-        host_disk_size: root_disk.capacity_bytes(),
+        host_disk_size: disk_capacity,
         host_disk_transfer: if direct {
             Some(nai_vmm_vphone::host_disk::transfer)
         } else {
@@ -420,7 +439,21 @@ fn main() -> Result<ExitCode> {
     };
     // session_create can already start SEP. Do not enter the library before GO.
     let manager = nai_protocol::wait_for_manager()?;
-    let hv_session = match HvSession::create_and_start(&params) {
+    let start_res = std::thread::scope(|scope| -> Result<_> {
+        if overlap_open.is_some() {
+            std::thread::Builder::new()
+                .name("vphone-root".into())
+                .spawn_scoped(scope, || {
+                    root_disk_slot.open(|| {
+                        let _boost = nai_vmm_vphone::ffi::RestoreBoost::begin();
+                        open_disk()
+                    });
+                })
+                .context("spawn root disk opener")?;
+        }
+        HvSession::create_and_start_when(&params, || root_disk_slot.backend().map(|_| ()))
+    });
+    let hv_session = match start_res {
         Ok(s) => s,
         Err(e) => {
             if let Some(nbd) = nbd_session {
@@ -429,6 +462,7 @@ fn main() -> Result<ExitCode> {
             return Err(e);
         }
     };
+    let root_disk = Arc::clone(root_disk_slot.backend()?);
     drop(restore_boost);
     let vmm_init_ms = t_vmm.elapsed().as_secs_f64() * 1000.0;
 
@@ -511,6 +545,7 @@ fn main() -> Result<ExitCode> {
         }
     }
     HvSession::check_disk_after_destroy()?;
+    drop(root_disk_slot);
     let exit = match SESSION_EXIT.get() {
         Some((code, reason)) => session_exit_code(*code, reason, started)?,
         None => session_exit_code(0, "unknown", started)?,
