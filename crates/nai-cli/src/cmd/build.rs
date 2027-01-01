@@ -482,6 +482,7 @@ pub async fn handle_build(client: &NaiClient, args: BuildArgs, out: OutputCtx) -
                     prefetch: None,
                     startup_manifest: None,
                     no_startup_manifest: args.no_startup_manifest,
+                    max_layer_size: None,
                     username: None,
                     password: None,
                 },
