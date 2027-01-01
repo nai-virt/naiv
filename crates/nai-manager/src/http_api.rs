@@ -421,7 +421,12 @@ async fn http_metrics_middleware(
 }
 
 async fn healthz() -> impl IntoResponse {
-    Json(json!({ "status": "ok" }))
+    Json(json!({
+        "status": "ok",
+        "host_abi": nai_protocol::current_host_abi(),
+        "host_os_version": nai_protocol::current_host_os_version(),
+        "host_macos_major": nai_protocol::current_host_macos_major(),
+    }))
 }
 
 async fn prometheus_metrics(State(state): State<Arc<ManagerState>>) -> impl IntoResponse {

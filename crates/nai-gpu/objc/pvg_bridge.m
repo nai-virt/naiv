@@ -101,14 +101,44 @@ static void *nai_pg_local_init_with_device(
     }
     id task = (__bridge id)res;
     Class cls = object_getClass(task);
-    Ivar ivUsingMap = class_getInstanceVariable(cls, "_usingMemoryMap");
-    bool usingMap = ivUsingMap && (*(bool *)((uint8_t *)res + ivar_getOffset(ivUsingMap)));
     id dev = (__bridge id)raw_device;
+    // macOS 26.x stores `_usingMemoryMap` on PGLocalTask; macOS 27+ removed that ivar
+    // and exposes the active PGMemoryMap directly on `_PGDevice.memoryMap`.
+    Ivar ivUsingMap = class_getInstanceVariable(cls, "_usingMemoryMap");
+    const char *mac27ZcEnv = getenv("NAI_PVG_MACOS27_ZERO_COPY");
+    bool allowMac27Zc = (mac27ZcEnv != NULL && strcmp(mac27ZcEnv, "1") == 0);
+    bool usingMap = ivUsingMap
+        ? (*(bool *)((uint8_t *)res + ivar_getOffset(ivUsingMap)))
+        : (allowMac27Zc && dev != nil && [(id<NaiPGDevicePrivate>)dev memoryMap] != nil);
     bool devIso = false;
+    bool devRangeBuf = true;
+    bool devSharedHeap = true;
+    bool devDetach = true;
+    bool devIosfcBuf = false;
     if (dev) {
-        Ivar ivIso = class_getInstanceVariable(object_getClass(dev), "_enableProcessIsolation");
+        Class devCls = object_getClass(dev);
+        Ivar ivIso = class_getInstanceVariable(devCls, "_enableProcessIsolation");
         if (ivIso) {
             devIso = *(bool *)((uint8_t *)raw_device + ivar_getOffset(ivIso));
+        }
+        // Intersect with _PGDevice capability ivars so we never force an unsupported
+        // path (e.g. macOS 27 sets _supportsRangeBuffer=1, _supportsSharedMemoryHeap=1,
+        // _supportsBufferWithIOSurface=1, but _supportsResourceDetachBacking=0).
+        Ivar ivDevRange = class_getInstanceVariable(devCls, "_supportsRangeBuffer");
+        if (ivDevRange) {
+            devRangeBuf = *(bool *)((uint8_t *)raw_device + ivar_getOffset(ivDevRange));
+        }
+        Ivar ivDevHeap = class_getInstanceVariable(devCls, "_supportsSharedMemoryHeap");
+        if (ivDevHeap) {
+            devSharedHeap = *(bool *)((uint8_t *)raw_device + ivar_getOffset(ivDevHeap));
+        }
+        Ivar ivDevDetach = class_getInstanceVariable(devCls, "_supportsResourceDetachBacking");
+        if (ivDevDetach) {
+            devDetach = *(bool *)((uint8_t *)raw_device + ivar_getOffset(ivDevDetach));
+        }
+        Ivar ivDevIosfc = class_getInstanceVariable(devCls, "_supportsBufferWithIOSurface");
+        if (ivDevIosfc) {
+            devIosfcBuf = *(bool *)((uint8_t *)raw_device + ivar_getOffset(ivDevIosfc));
         }
     }
     if (usingMap && !devIso) {
@@ -117,15 +147,19 @@ static void *nai_pg_local_init_with_device(
         id mtl = ivMtl ? object_getIvar(task, ivMtl) : nil;
         if (mtl) {
             id<NaiMTLDevicePrivate> pmtl = (id<NaiMTLDevicePrivate>)mtl;
-            bool supBuf = [mtl respondsToSelector:@selector(supportsBufferWithAddressRanges)]
+            bool supBuf = devRangeBuf
+                && [mtl respondsToSelector:@selector(supportsBufferWithAddressRanges)]
                 && [pmtl supportsBufferWithAddressRanges];
-            bool supHeap = [mtl respondsToSelector:@selector(supportsHeapWithAddressRanges)]
+            bool supHeap = devSharedHeap
+                && [mtl respondsToSelector:@selector(supportsHeapWithAddressRanges)]
                 && [pmtl supportsHeapWithAddressRanges];
-            bool supDetach = [mtl respondsToSelector:@selector(supportsResourceDetachBacking)]
+            bool supDetach = devDetach
+                && [mtl respondsToSelector:@selector(supportsResourceDetachBacking)]
                 && [pmtl supportsResourceDetachBacking];
             Ivar ivBuf = class_getInstanceVariable(baseCls, "_supportsBufferWithAddressRanges");
             Ivar ivHeap = class_getInstanceVariable(baseCls, "_supportsHeapWithAddressRanges");
             Ivar ivDetach = class_getInstanceVariable(baseCls, "_supportsResourceDetachBacking");
+            Ivar ivIosfc = class_getInstanceVariable(baseCls, "_ioSurfaceBuffersAllowed");
             if (ivBuf) {
                 *(bool *)((uint8_t *)res + ivar_getOffset(ivBuf)) = supBuf;
             }
@@ -134,6 +168,9 @@ static void *nai_pg_local_init_with_device(
             }
             if (ivDetach) {
                 *(bool *)((uint8_t *)res + ivar_getOffset(ivDetach)) = supDetach;
+            }
+            if (ivIosfc && devIosfcBuf) {
+                *(bool *)((uint8_t *)res + ivar_getOffset(ivIosfc)) = true;
             }
         }
     }

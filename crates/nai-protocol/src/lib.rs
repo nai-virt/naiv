@@ -935,6 +935,41 @@ pub fn current_host_abi() -> String {
     CACHED.get_or_init(compute_host_abi_uncached).clone()
 }
 
+/// Host macOS product version (e.g. `"26.6.2"` or `"27.2.1"` via `kern.osproductversion`).
+pub fn current_host_os_version() -> Option<String> {
+    static CACHED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            #[cfg(target_os = "macos")]
+            {
+                sysctl_string(c"kern.osproductversion")
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                None
+            }
+        })
+        .clone()
+}
+
+/// Parse the leading major version integer from a macOS product version string (`"27.2.1"` -> `Some(27)`).
+pub fn parse_macos_major_version(version: &str) -> Option<u32> {
+    version
+        .trim()
+        .split('.')
+        .next()
+        .and_then(|major| major.parse::<u32>().ok())
+        .filter(|&v| v > 0)
+}
+
+/// Host macOS major version integer (e.g. `Some(26)` or `Some(27)`), used by cluster routers
+/// to match same-major guest OS images and prevent macOS 27 guests from landing on macOS 26 hosts.
+pub fn current_host_macos_major() -> Option<u32> {
+    current_host_os_version()
+        .as_deref()
+        .and_then(parse_macos_major_version)
+}
+
 fn compute_host_abi_uncached() -> String {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
@@ -1849,4 +1884,23 @@ fn vphone_machine_contract() {
     assert!(ImageKind::System
         .validate_boot(machine, true, true, None, None, &Devices::default())
         .is_err());
+}
+
+#[cfg(test)]
+mod host_os_tests {
+    use super::*;
+
+    #[test]
+    fn parse_macos_major_version_extracts_26_and_27() {
+        assert_eq!(parse_macos_major_version("26.6.2"), Some(26));
+        assert_eq!(parse_macos_major_version("27.2.1"), Some(27));
+        assert_eq!(parse_macos_major_version(" 27.0 "), Some(27));
+        assert_eq!(parse_macos_major_version(""), None);
+        assert_eq!(parse_macos_major_version("0.1"), None);
+        #[cfg(target_os = "macos")]
+        {
+            assert!(current_host_os_version().is_some());
+            assert!(current_host_macos_major().unwrap_or(0) >= 14);
+        }
+    }
 }
