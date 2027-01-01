@@ -332,6 +332,7 @@ struct NaiPvgHandle {
     atomic_uint_fast64_t iosfc_irq_count;
     atomic_bool          alive;
     atomic_bool          process_isolation;
+    atomic_bool          remote_gpu_mappings_possible;
 };
 
 static atomic_uint_fast32_t g_next_display_serial = 0x4e414901U;
@@ -1076,11 +1077,21 @@ static bool build_devices_locked(
     const char *iso = getenv("NAI_PVG_PROCESS_ISOLATION");
     bool use_process_isolation = (iso && strcmp(iso, "1") == 0);
     bool applied_isolation = false;
-    if ([devDesc respondsToSelector:@selector(setEnableProcessIsolation:)]) {
+    bool selector_present = [devDesc respondsToSelector:@selector(setEnableProcessIsolation:)];
+    if (selector_present) {
         devDesc.enableProcessIsolation = use_process_isolation ? YES : NO;
         applied_isolation = use_process_isolation;
     }
+    NSOperatingSystemVersion hostVer = [[NSProcessInfo processInfo] operatingSystemVersion];
+    const char *forceOverwrite = getenv("NAI_PVG_ALLOW_COW_OVERWRITE");
+    bool allowOverwriteOverride = (forceOverwrite && strcmp(forceOverwrite, "1") == 0);
+    // On macOS 27+, ParavirtualizedGraphics routes guest GPU tasks through remote XPC workers
+    // (PGRemoteTask) even when enableProcessIsolation=NO. Disable runtime VM_FLAGS_OVERWRITE
+    // on file-backed COW segments whenever remote GPU mappings cannot be ruled out so xpc_shmem
+    // mappings stay coherent across snapshot forks (zero black/corrupted frames or Metal aborts).
+    bool remote_possible = !allowOverwriteOverride && (applied_isolation || !selector_present || hostVer.majorVersion >= 27);
     atomic_store_explicit(&h->process_isolation, applied_isolation, memory_order_release);
+    atomic_store_explicit(&h->remote_gpu_mappings_possible, remote_possible, memory_order_release);
     devDesc.displayPortCount = 1;
     devDesc.raiseInterrupt = ^(uint32_t vector) {
         atomic_fetch_add(&h->gfx_irq_count, 1);
@@ -1847,4 +1858,9 @@ void nai_pvg_get_stats(NaiPvgHandle *h, NaiPvgStats *out_stats) {
 bool nai_pvg_process_isolation_enabled(const NaiPvgHandle *h) {
     if (!h) return false;
     return atomic_load_explicit(&h->process_isolation, memory_order_acquire);
+}
+
+bool nai_pvg_remote_gpu_mappings_possible(const NaiPvgHandle *h) {
+    if (!h) return false;
+    return atomic_load_explicit(&h->remote_gpu_mappings_possible, memory_order_acquire);
 }

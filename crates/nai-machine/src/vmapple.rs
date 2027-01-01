@@ -126,7 +126,8 @@ impl Machine for Vmapple {
             )
             .context("initialize ParavirtualizedGraphics subsystem for vmapple")?;
             let process_isolation = subsystem.process_isolation_enabled();
-            if process_isolation {
+            let remote_gpu_mappings_possible = subsystem.remote_gpu_mappings_possible();
+            if process_isolation || remote_gpu_mappings_possible {
                 // Keep remote ParavirtualizedGraphicsGPUTask xpc_shmem mappings coherent with
                 // guest RAM on snapshot forks: anonymous holes still reclaim via
                 // MADV_FREE_REUSABLE, while file-backed COW segments skip VM_FLAGS_OVERWRITE.
@@ -138,6 +139,8 @@ impl Machine for Vmapple {
                 ?display_mode,
                 restored = restored_gpu.is_some(),
                 process_isolation,
+                remote_gpu_mappings_possible,
+                allow_cow_overwrite = !(process_isolation || remote_gpu_mappings_possible),
                 "registered ParavirtualizedGraphics (/arm-io/gfx @ 0x{:x}, /arm-io/iosurface-mapper @ 0x{:x})",
                 APV_GFX_BASE,
                 APV_IOSFC_BASE
