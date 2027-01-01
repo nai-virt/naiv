@@ -5,7 +5,7 @@ use clap::Parser;
 use nai_nbd::NbdServer;
 use nai_net::VmUserspaceNat;
 use nai_protocol::APPLE_SILICON_PAGE_SIZE;
-use nai_storage::{is_remote_layer_uri, OverlayBdBackend};
+use nai_storage::{is_remote_layer_uri, BlockBackend, OverlayBdBackend};
 use nai_vmm_vphone::config::{
     bind_unix_listener_safe, export_updated_aux_bundle, prepare_sun_safe_path, CliArgs,
     ResolvedRuntimeConfig,
@@ -282,7 +282,8 @@ fn main() -> Result<ExitCode> {
     let vsock_sock = prepare_sun_safe_path(&cfg.vsock_sock_requested, &short_dir, "vsock.sock")?;
     let dial_sock = prepare_sun_safe_path(&cfg.dial_sock_requested, &short_dir, "dial.sock")?;
 
-    // Start the NBD export before entering the hypervisor.
+    // Default to NBD for compatibility with external disk tools; opt into
+    // in-process `host://root` with `NAI_VPHONE_DISK_TRANSPORT=direct`.
     let tokio_rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
@@ -291,17 +292,27 @@ fn main() -> Result<ExitCode> {
             .context("build tokio runtime")?,
     );
     let rt_handle = tokio_rt.handle().clone();
+    let direct = match std::env::var("NAI_VPHONE_DISK_TRANSPORT").as_deref() {
+        Ok("direct") => true,
+        Ok("nbd") | Ok("") | Err(std::env::VarError::NotPresent) => false,
+        _ => anyhow::bail!("NAI_VPHONE_DISK_TRANSPORT must be nbd or direct"),
+    };
     let root_disk = Arc::new(open_overlaybd_backend(&cfg, &rt_handle)?);
-    let nbd_session = {
+    let nbd_session = if direct {
+        None
+    } else {
         let _enter = rt_handle.enter();
         let nbd_backend: Arc<dyn nai_nbd::NbdBackend> = Arc::clone(&root_disk) as _;
-        NbdServer::bind(&short_dir.join("nbd.sock"), "disk", nbd_backend)?
+        let srv = NbdServer::bind(&short_dir.join("nbd.sock"), "disk", nbd_backend)?;
+        if nbd_link.is_symlink() {
+            std::fs::remove_file(&nbd_link)?;
+        }
+        std::os::unix::fs::symlink(srv.socket_path(), &nbd_link)?;
+        Some(srv)
     };
-    if nbd_link.is_symlink() {
-        std::fs::remove_file(&nbd_link)?;
-    }
-    std::os::unix::fs::symlink(nbd_session.socket_path(), &nbd_link)?;
-    let nbd_url_str = nbd_session.nbd_url().to_string();
+    let disk_url = nbd_session
+        .as_ref()
+        .map_or_else(|| "host://root".to_owned(), |s| s.nbd_url().to_string());
 
     // Bring up the policy and network bridge before the guest can send packets.
     let (host_net_fd, vmm_net_fd) = create_dgram_socketpair_4mb()?;
@@ -332,8 +343,16 @@ fn main() -> Result<ExitCode> {
         Ok::<_, anyhow::Error>((listener, path, fwds))
     })?;
 
+    if direct
+        && std::fs::read_dir(&short_dir)
+            .ok()
+            .is_some_and(|mut d| d.next().is_none())
+    {
+        let _ = std::fs::remove_dir(&short_dir);
+    }
+
     let c_fw = CString::new(fw_dir.as_os_str().as_bytes())?;
-    let c_disk = CString::new(nbd_url_str.as_str())?;
+    let c_disk = CString::new(disk_url.as_str())?;
     let c_nvram = CString::new(nvram_dst.as_os_str().as_bytes())?;
     let c_seprom = CString::new(sep_rom.as_os_str().as_bytes())?;
     let c_sepstor = CString::new(sep_storage_dst.as_os_str().as_bytes())?;
@@ -387,13 +406,26 @@ fn main() -> Result<ExitCode> {
         external_disk_snapshot: true,
         on_exit: Some(on_vmm_exit),
         on_exit_ctx: std::ptr::null_mut(),
+        host_disk_ctx: if direct {
+            Arc::as_ptr(&root_disk).cast_mut().cast()
+        } else {
+            std::ptr::null_mut()
+        },
+        host_disk_size: root_disk.capacity_bytes(),
+        host_disk_transfer: if direct {
+            Some(nai_vmm_vphone::host_disk::transfer)
+        } else {
+            None
+        },
     };
     // session_create can already start SEP. Do not enter the library before GO.
     let manager = nai_protocol::wait_for_manager()?;
     let hv_session = match HvSession::create_and_start(&params) {
         Ok(s) => s,
         Err(e) => {
-            nbd_session.close_clean(&rt_handle);
+            if let Some(nbd) = nbd_session {
+                nbd.close_clean(&rt_handle);
+            }
             return Err(e);
         }
     };
@@ -404,7 +436,7 @@ fn main() -> Result<ExitCode> {
         vm_id: cfg.vm_id.clone(),
         machine_type: cfg.machine_type,
         session: Mutex::new(Some(hv_session)),
-        nbd_disk: Mutex::new(Some(nbd_session)),
+        nbd_disk: Mutex::new(nbd_session),
         root_disk: Some(Arc::clone(&root_disk)),
         snapshot_ctx: Some(SnapshotRuntimeContext {
             store: snapshot_store,
@@ -428,7 +460,7 @@ fn main() -> Result<ExitCode> {
         run_dir: cfg.run_dir.clone(),
         vsock_sock: vsock_sock.clone(),
         control_sock: actual_ctrl_sock,
-        disk_path: PathBuf::from(&nbd_url_str),
+        disk_path: PathBuf::from(&disk_url),
         cpus: cfg.cpus,
         screen_width: cfg.width,
         screen_height: cfg.height,
@@ -459,6 +491,7 @@ fn main() -> Result<ExitCode> {
         tracing::info!(
             vm_id = %state.vm_id,
             boot_mode = if cfg.restore_snapshot_id.is_some() { "warm" } else { "cold" },
+            disk_url = %state.disk_path.display(),
             control_sock = %state.control_sock.display(),
             "vPhone control ready"
         );
@@ -467,11 +500,15 @@ fn main() -> Result<ExitCode> {
         run_main_runloop();
     }
 
-    // Stop and destroy HvSession BEFORE dropping `composed_ram` / `nbd_disk`!
+    // Stop and destroy HvSession BEFORE dropping `composed_ram` / `root_disk`!
     let s_opt = state.session.lock().take();
     drop(s_opt);
     if let Some(nbd) = state.nbd_disk.lock().take() {
         rt_handle.block_on(nbd.close())?;
+    } else if let Some(ref disk) = state.root_disk {
+        if let Err(error) = disk.flush() {
+            tracing::warn!(%error, "final host disk flush failed");
+        }
     }
     HvSession::check_disk_after_destroy()?;
     let exit = match SESSION_EXIT.get() {

@@ -232,6 +232,47 @@ fn ready_exposes_nbd_but_does_not_enter_the_hypervisor_before_go() {
 }
 
 #[test]
+fn ready_direct_transport_skips_nbd_export() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = launch_fixture(&tmp);
+    let run_dir = tmp.path().join("run-vm-direct");
+    let disk = tmp.path().join("root.obd");
+    nai_storage::create_empty_obd_disk(&disk, 8 << 20).unwrap();
+    cfg.vm.storage.root.overlaybd_lower_layers = vec![disk];
+    let config = tmp.path().join("vm.json");
+    std::fs::write(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let (mut manager, child) = UnixStream::pair().unwrap();
+    manager
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let proc = Command::new(env!("CARGO_BIN_EXE_nai-vmm-vphone"))
+        .arg("--config")
+        .arg(config)
+        .arg("--run-dir")
+        .arg(&run_dir)
+        .env("NAI_VPHONE_DISK_TRANSPORT", "direct")
+        .env("NAI_STARTUP_HANDSHAKE", "1")
+        .stdin(Stdio::from(std::os::fd::OwnedFd::from(child)))
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut msg = [0; 5];
+    manager.read_exact(&mut msg).unwrap();
+    assert_eq!(&msg, b"READY");
+    assert!(std::fs::symlink_metadata(run_dir.join("nbd.sock")).is_err());
+    assert!(cfg.runtime.dial_sock.exists() && cfg.runtime.control_sock.exists());
+    drop(manager);
+    let output = proc.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("nai_vphone_hv_create"));
+}
+
+#[test]
 fn writable_firmware_is_private_and_survives_restart() {
     use nai_vmm_vphone::config::initialize_private_state;
     let template = tempfile::tempdir().unwrap();

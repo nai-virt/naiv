@@ -7,6 +7,7 @@
 pub mod config;
 pub mod control_sock;
 pub mod ffi;
+pub mod host_disk;
 pub mod input;
 pub mod net_bridge;
 pub mod snapshot;

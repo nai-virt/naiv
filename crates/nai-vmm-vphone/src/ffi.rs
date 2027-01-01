@@ -16,6 +16,16 @@ pub type VphoneExitCb =
 
 pub type VphoneFrameCb = extern "C" fn(frame_seq: u64, width: u32, height: u32, ctx: *mut c_void);
 
+pub type VphoneHostDiskTransferCb = Option<
+    unsafe extern "C" fn(
+        ctx: *mut c_void,
+        op: u8,
+        offset: u64,
+        data: *mut c_void,
+        len: u32,
+    ) -> c_int,
+>;
+
 #[repr(C)]
 pub struct NaiVphoneHvParams {
     pub fw_dir: *const c_char,
@@ -44,6 +54,9 @@ pub struct NaiVphoneHvParams {
     pub external_disk_snapshot: bool,
     pub on_exit: VphoneExitCb,
     pub on_exit_ctx: *mut c_void,
+    pub host_disk_ctx: *mut c_void,
+    pub host_disk_size: u64,
+    pub host_disk_transfer: VphoneHostDiskTransferCb,
 }
 
 #[repr(C)]

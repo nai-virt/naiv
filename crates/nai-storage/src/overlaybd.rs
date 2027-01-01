@@ -1077,6 +1077,31 @@ impl OverlayBdBackend {
         })
     }
 
+    /// Sync the active upper without reopening its paths on macOS, where
+    /// `LocalFile::sync` already issues `File::sync_all` (`F_FULLFSYNC`).
+    pub fn flush_open_files(&self) -> Result<()> {
+        self.flush_image(!cfg!(target_os = "macos"))
+    }
+
+    fn flush_image(&self, sync_paths: bool) -> Result<()> {
+        for cf in &self.oci_cached_files {
+            self.rt.block_on(cf.sync())?;
+        }
+        if self.read_only {
+            return Ok(());
+        }
+        self.rt.block_on(async {
+            let img_guard = self.image.write().await;
+            let img = img_guard.as_rw()?;
+            img.sync().await?;
+            if sync_paths {
+                durable_path(&self.upper_dir.join("upper.data"))?;
+                durable_path(&self.upper_dir.join("upper.index"))?;
+            }
+            Ok(())
+        })
+    }
+
     /// Seal current upper to `dest_layer`, reset upper to a fresh empty layer, and restack
     /// on top of `[existing_lowers..., dest_layer]`.
     pub fn restack_upper(&self, dest_layer: &Path) -> Result<()> {
@@ -1221,20 +1246,7 @@ impl BlockBackend for OverlayBdBackend {
     }
 
     fn flush(&self) -> Result<()> {
-        for cf in &self.oci_cached_files {
-            self.rt.block_on(cf.sync())?;
-        }
-        if self.read_only {
-            return Ok(());
-        }
-        self.rt.block_on(async {
-            let img_guard = self.image.write().await;
-            let img = img_guard.as_rw()?;
-            img.sync().await?;
-            durable_path(&self.upper_dir.join("upper.data"))?;
-            durable_path(&self.upper_dir.join("upper.index"))?;
-            Ok(())
-        })
+        self.flush_image(true)
     }
 
     fn lower_layers(&self) -> Vec<PathBuf> {
