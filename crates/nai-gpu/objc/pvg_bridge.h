@@ -174,6 +174,7 @@ bool nai_pvg_reconfigure_display(
 
 void nai_pvg_get_stats(NaiPvgHandle *h, NaiPvgStats *out_stats);
 bool nai_pvg_process_isolation_enabled(const NaiPvgHandle *h);
+bool nai_pvg_remote_gpu_mappings_possible(const NaiPvgHandle *h);
 
 #ifdef __cplusplus
 }

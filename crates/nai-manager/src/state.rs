@@ -1723,12 +1723,19 @@ impl ManagerState {
                 );
                 self.persist_vms()?;
 
+                // Disks snapshotted live (`snapshot == true`) were not unmounted before snapshot
+                // and remain mounted in guest RAM unless explicitly overridden (`unmount_paths`).
+                let resume_agent_mounts: Vec<MountSpec> = effective_mounts
+                    .iter()
+                    .filter(|m| !matches!(m, MountSpec::Disk(d) if d.snapshot && !d.guest_path.as_ref().is_some_and(|gp| unmount_paths.contains(gp))))
+                    .cloned()
+                    .collect();
                 let resume_ctx = ResumeContext {
                     sandbox_id: new_vm_id.clone(),
                     epoch: (manifest.layer_depth + 1) as u64,
                     host_time_ns: now_unix_ns(),
                     env: resume_env,
-                    mounts: build_agent_directives(&effective_mounts),
+                    mounts: build_agent_directives(&resume_agent_mounts),
                     unmount_paths,
                 };
                 match self.start_vm(&new_vm_id, Some(resume_ctx)).await {
