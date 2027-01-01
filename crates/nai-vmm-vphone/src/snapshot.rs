@@ -74,8 +74,9 @@ fn scan_page_runs(
     Ok(())
 }
 
-fn collect_nonzero_base_ranges(file: &File, slice: &[u8], ram_bytes: u64) -> Result<Vec<RamRange>> {
-    let page_sz = PAGE_SIZE as usize;
+/// Return a conservative cover of the data. None means the filesystem did
+/// not supply usable extent information, so fall back to checking the bytes.
+fn base_data_extents(file: &File, ram_bytes: u64) -> Option<Vec<(u64, u64)>> {
     let fd = file.as_raw_fd();
     let mut extents: Vec<(u64, u64)> = Vec::new();
     let mut pos = 0u64;
@@ -86,19 +87,17 @@ fn collect_nonzero_base_ranges(file: &File, slice: &[u8], ram_bytes: u64) -> Res
             if err == libc::ENXIO {
                 break;
             }
-            extents = vec![(0, ram_bytes)];
-            break;
+            return None;
         }
         let d_u = (d as u64).min(ram_bytes);
         if d_u >= ram_bytes {
             break;
         }
         let h = unsafe { libc::lseek(fd, d, libc::SEEK_HOLE) };
-        let h_u = if h < 0 {
-            ram_bytes
-        } else {
-            (h as u64).min(ram_bytes)
-        };
+        if h <= d || d_u < pos {
+            return None;
+        }
+        let h_u = (h as u64).min(ram_bytes);
         let s_al = d_u & !(PAGE_SIZE - 1);
         let e_al = h_u
             .div_ceil(PAGE_SIZE)
@@ -111,9 +110,16 @@ fn collect_nonzero_base_ranges(file: &File, slice: &[u8], ram_bytes: u64) -> Res
                 extents.push((s_al, e_al));
             }
         }
-        pos = h_u.max(d_u + PAGE_SIZE);
+        // Resume at the end of the *covered* page. Advancing one whole
+        // page from an unaligned data offset can skip the next extent.
+        pos = e_al;
     }
+    Some(extents)
+}
 
+fn collect_nonzero_base_ranges(file: &File, slice: &[u8], ram_bytes: u64) -> Result<Vec<RamRange>> {
+    let extents = base_data_extents(file, ram_bytes).unwrap_or_else(|| vec![(0, ram_bytes)]);
+    let page_sz = PAGE_SIZE as usize;
     let mut ranges = Vec::new();
     scan_page_runs(
         &extents,
@@ -197,6 +203,27 @@ impl Drop for ReadOnlyMmap {
     }
 }
 
+/// libvphone_hv already skips zero pages in its full-length, identity-offset
+/// sparse dump. A filesystem may report allocated zeroes as data; including
+/// those is byte-exact. This shortcut is never valid for a packed delta:
+/// holes in a child can mask non-zero parent bytes.
+fn base_ranges(path: &Path, ram_bytes: u64, native_dump: bool) -> Result<Vec<RamRange>> {
+    if native_dump {
+        if let Some(extents) = base_data_extents(&File::open(path)?, ram_bytes) {
+            return Ok(extents
+                .into_iter()
+                .map(|(start, end)| RamRange {
+                    guest_offset: start,
+                    file_offset: start,
+                    len: end - start,
+                })
+                .collect());
+        }
+    }
+    let mmap = ReadOnlyMmap::open(path, ram_bytes as usize)?;
+    collect_nonzero_base_ranges(&mmap.file, mmap.as_slice(), ram_bytes)
+}
+
 /// Converts a quiesced `platform/ram.base` dump into `SnapshotStore` format:
 /// - Root: O(1) rename to `snap_dir/ram.base` with sparse or contiguous ranges.
 /// - Child snapshot (`parent_id == Some(pid)`): compares 16 KiB pages against the parent chain's
@@ -215,8 +242,15 @@ pub fn export_ram_artifact(
         snap_dir,
         ram_bytes,
         parent_id,
-        false,
+        RamExport::Delta,
     )
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RamExport {
+    ColdBase,
+    Delta,
+    FullDelta,
 }
 
 fn export_ram_layer(
@@ -225,7 +259,7 @@ fn export_ram_layer(
     snap_dir: &Path,
     ram_bytes: u64,
     parent_id: Option<&str>,
-    full_delta: bool,
+    export: RamExport,
 ) -> Result<(String, u32)> {
     ensure!(
         ram_bytes.is_multiple_of(PAGE_SIZE),
@@ -242,7 +276,20 @@ fn export_ram_layer(
     );
 
     let map_len = ram_bytes as usize;
-    let Some(pid) = parent_id else {
+    // The disk chain still owns the parent and counts towards the depth limit.
+    let parent_chain = parent_id
+        .map(|pid| store.resolve_ancestor_chain(pid))
+        .transpose()?
+        .unwrap_or_default();
+    let layer_depth = parent_chain.len() as u32;
+    ensure!(
+        (layer_depth as usize) < MAX_SNAPSHOT_LAYERS,
+        "snapshot chain depth {layer_depth} reaches limit ({MAX_SNAPSHOT_LAYERS})"
+    );
+
+    // As in nai-machine, a cold boot can inherit a disk without inheriting RAM.
+    // Only compare against a parent whose in-memory state was actually restored.
+    let Some(pid) = parent_id.filter(|_| export != RamExport::ColdBase) else {
         let dst_base = snap_dir.join("ram.base");
         std::fs::rename(quiesced_ram_base, &dst_base).with_context(|| {
             format!(
@@ -251,24 +298,16 @@ fn export_ram_layer(
                 dst_base.display()
             )
         })?;
-        let mmap = ReadOnlyMmap::open(&dst_base, map_len)?;
-        let ranges = collect_nonzero_base_ranges(&mmap.file, mmap.as_slice(), ram_bytes)?;
-        drop(mmap);
+        let ranges = base_ranges(&dst_base, ram_bytes, export == RamExport::ColdBase)?;
         RamRangeTable::new(ram_bytes, compact_dense_root(ranges, ram_bytes))?
             .write_to_file(&snap_dir.join("ram.ranges"))?;
-        return Ok(("ram.base".to_string(), 0));
+        return Ok(("ram.base".to_string(), layer_depth));
     };
 
-    let parent_chain = store.resolve_ancestor_chain(pid)?;
-    let layer_depth = parent_chain.len() as u32;
-    ensure!(
-        (layer_depth as usize) < MAX_SNAPSHOT_LAYERS,
-        "snapshot chain depth {layer_depth} reaches limit ({MAX_SNAPSHOT_LAYERS})"
-    );
     // A template forked hundreds of times may justify a larger delta on disk.
     // Validate the parent chain without allocating/remapping parent RAM, since
     // the quiesced dump is complete (including zero pages masking the parent).
-    if full_delta {
+    if export == RamExport::FullDelta {
         let parent_ram_bytes = store.validate_memory_chain(&parent_chain)?;
         ensure!(
             parent_ram_bytes == ram_bytes,
@@ -430,9 +469,9 @@ fn save_vphone_snapshot_with_session(
     params: &Value,
     capture_quiesced: impl FnOnce(&Path, &Path) -> Result<Option<u16>>,
 ) -> Result<SnapshotManifest> {
-    let full_delta = match std::env::var("NAI_VPHONE_RAM_LAYER").as_deref() {
-        Ok("delta") | Err(std::env::VarError::NotPresent) => false,
-        Ok("full") => true,
+    let warm_export = match std::env::var("NAI_VPHONE_RAM_LAYER").as_deref() {
+        Ok("delta") | Err(std::env::VarError::NotPresent) => RamExport::Delta,
+        Ok("full") => RamExport::FullDelta,
         _ => anyhow::bail!("NAI_VPHONE_RAM_LAYER must be delta or full"),
     };
     let snap_id = params
@@ -487,7 +526,11 @@ fn save_vphone_snapshot_with_session(
             snap_dir,
             ram_bytes,
             parent_id.as_deref(),
-            full_delta,
+            if ctx.restored_from_snapshot {
+                warm_export
+            } else {
+                RamExport::ColdBase
+            },
         )?;
 
         let aux_file = match ctx.aux_source.as_ref().filter(|p| p.is_file()) {
@@ -564,6 +607,7 @@ fn save_vphone_snapshot_with_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nai_devices::GuestMemory;
     use nai_protocol::{default_network_interfaces, Devices};
     use nai_storage::OverlayBdBackend;
     use serde_json::json;
@@ -612,6 +656,131 @@ mod tests {
             held_leases: None,
             save_permits: Arc::new(Semaphore::new(1)),
         }
+    }
+
+    #[test]
+    fn cold_disk_child_owns_ram_and_warm_child_inherits_it() {
+        const MIB: u64 = 1024 * 1024;
+        let td = tempdir().unwrap();
+        let mut ctx = make_test_ctx(td.path(), None, None);
+        let save = |ctx: &SnapshotRuntimeContext, id: &str, mib: u64, fill: u8| {
+            save_vphone_snapshot_with_session(
+                ctx,
+                "vm-1",
+                2,
+                mib,
+                &json!({"snapshot_id": id}),
+                |platform, dir| {
+                    write_mock_platform_state(platform, mib * MIB, fill)?;
+                    ctx.root_disk.export_snapshot_layer(&dir.join("disk.obd"))?;
+                    Ok(None)
+                },
+            )
+            .unwrap()
+        };
+        save(&ctx, "disk-parent", 4, 0x11);
+        ctx.parent_snapshot_id = Some("disk-parent".into());
+        // Disk-only cold starts can change the memory size. Equal sizes must not
+        // accidentally reintroduce a dependency on the old boot's RAM either.
+        for (id, mib) in [("resized", 3), ("same-size", 4)] {
+            let cold = save(&ctx, id, mib, 0x22);
+            assert_eq!(cold.ram_file, "ram.base");
+            assert_eq!(cold.parent_id.as_deref(), Some("disk-parent"));
+            assert_eq!(cold.layer_depth, 1);
+            assert_eq!(cold.memory_bytes, mib * MIB);
+            assert!(!ctx.store.snapshot_dir(id).join("ram.delta").exists());
+        }
+        ctx.parent_snapshot_id = Some("resized".into());
+        ctx.restored_from_snapshot = true;
+        let warm = save(&ctx, "warm", 3, 0x33);
+        assert_eq!(warm.parent_id.as_deref(), Some("resized"));
+        assert_eq!(warm.layer_depth, 2);
+        assert_eq!(warm.ram_file, "ram.delta");
+        let chain = ctx.store.resolve_ancestor_chain("warm").unwrap();
+        assert_eq!(chain.len(), 3);
+        let compose = |n| {
+            ctx.store
+                .compose_memory_with_options(
+                    0,
+                    &chain[..n],
+                    ComposeOptions {
+                        cow_mapping: CowMappingStrategy::Contiguous,
+                    },
+                )
+                .unwrap()
+        };
+        let parent = compose(2);
+        let child = compose(3);
+        assert_eq!(child.size(), 3 * MIB);
+        let mut byte = [0];
+        child.read_bytes(0, &mut byte).unwrap();
+        assert_eq!(byte, [0x33]);
+        child.write_bytes(0, &[0x44]).unwrap();
+        parent.read_bytes(0, &mut byte).unwrap();
+        assert_eq!(byte, [0x22]);
+        compose(3).read_bytes(0, &mut byte).unwrap();
+        assert_eq!(byte, [0x33]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn short_sparse_extents_across_a_page_boundary_survive_restore() {
+        use std::os::unix::fs::FileExt;
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("ram.base");
+        let f = File::create_new(&path).unwrap();
+        let size = 128 << 20;
+        let base = 32 << 20;
+        f.set_len(size).unwrap();
+        f.write_all_at(&[0x51; 4096], base + 12288).unwrap();
+        f.write_all_at(&[0x62; 4096], base + 20480).unwrap();
+        f.sync_all().unwrap();
+        // Expose two 4 KiB data fragments in adjacent 16 KiB guest pages.
+        // On volumes without hole punching the same bytes must still round-trip.
+        for (offset, len) in [(0, 12288), (16384, 4096), (24576, 8192)] {
+            let hole = libc::fpunchhole_t {
+                fp_flags: 0,
+                reserved: 0,
+                fp_offset: (base + offset) as _,
+                fp_length: len,
+            };
+            // SAFETY: the open descriptor and input struct live through fcntl.
+            unsafe {
+                libc::fcntl(f.as_raw_fd(), libc::F_PUNCHHOLE, &hole);
+            }
+        }
+        f.sync_all().unwrap();
+        let mmap = ReadOnlyMmap::open(&path, size as usize).unwrap();
+        let ranges = collect_nonzero_base_ranges(&mmap.file, mmap.as_slice(), size).unwrap();
+        assert_eq!(
+            ranges,
+            vec![RamRange {
+                guest_offset: base,
+                file_offset: base,
+                len: 2 * PAGE_SIZE
+            }]
+        );
+        let table = RamRangeTable::new(size, base_ranges(&path, size, true).unwrap()).unwrap();
+        let ranges_path = dir.path().join("ram.ranges");
+        table.write_to_file(&ranges_path).unwrap();
+        let mem = nai_snapshot::CanonicalMemory::compose_from_layers_with_options(
+            0,
+            size,
+            &[nai_snapshot::MemoryLayerSpec {
+                data_path: path,
+                ranges_path,
+            }],
+            ComposeOptions {
+                cow_mapping: CowMappingStrategy::Contiguous,
+            },
+        )
+        .unwrap();
+        let mut restored = [0; 2 * PAGE_SIZE as usize];
+        mem.read_bytes(base, &mut restored).unwrap();
+        assert_eq!(
+            &restored[..],
+            &mmap.as_slice()[base as usize..base as usize + restored.len()]
+        );
     }
 
     fn write_mock_platform_state(platform_dir: &Path, ram_bytes: u64, fill: u8) -> Result<()> {
@@ -816,8 +985,15 @@ mod tests {
         // Replace the entire delta with the original bytes. This also
         // exercises formerly dirty pages that have since been zeroed.
         std::fs::write(&dump, &root_buf).unwrap();
-        let (file, depth) =
-            export_ram_layer(store, &dump, &fast, ram_bytes, Some("d1"), true).unwrap();
+        let (file, depth) = export_ram_layer(
+            store,
+            &dump,
+            &fast,
+            ram_bytes,
+            Some("d1"),
+            RamExport::FullDelta,
+        )
+        .unwrap();
         assert_eq!(file, "ram.delta");
         assert_eq!(depth, 2);
         assert!(!dump.exists());
@@ -903,9 +1079,15 @@ mod tests {
         std::fs::create_dir_all(&bad_full).unwrap();
         let bad_dump = bad_full.join("quiesced.bin");
         std::fs::write(&bad_dump, &expected).unwrap();
-        assert!(
-            export_ram_layer(store, &bad_dump, &bad_full, ram_bytes, Some("leaf"), true).is_err()
-        );
+        assert!(export_ram_layer(
+            store,
+            &bad_dump,
+            &bad_full,
+            ram_bytes,
+            Some("leaf"),
+            RamExport::FullDelta
+        )
+        .is_err());
     }
 
     #[test]
