@@ -57,6 +57,12 @@ pub struct InitArgs {
     /// Escape hatch: skip injecting `nai-agent` (raw OS import only).
     #[arg(long = "no-agent", help_heading = "Advanced Options")]
     pub no_agent: bool,
+
+    /// Optional maximum compressed size per OverlayBD base layer blob (e.g. `15G`, `16G`).
+    /// When omitted (default), emits a single base layer. When set and the base layer exceeds
+    /// this cap, splits it into disjoint LBA shards to stay under OCI registry per-blob limits.
+    #[arg(long = "max-layer-size", help_heading = "Advanced Options")]
+    pub max_layer_size: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]

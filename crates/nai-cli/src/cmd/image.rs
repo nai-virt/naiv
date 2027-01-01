@@ -88,6 +88,11 @@ pub struct PushCmdArgs {
     /// Optional registry username.
     #[arg(long)]
     pub username: Option<String>,
+    /// Optional maximum compressed size per uploaded OverlayBD layer blob (e.g. `15G`, `18G`).
+    /// Local layers exceeding this cap are transparently split into disjoint LBA shards prior to
+    /// upload (smaller layers and remote external refs are left untouched).
+    #[arg(long = "max-layer-size")]
+    pub max_layer_size: Option<String>,
     /// Optional registry password.
     #[arg(long)]
     pub password: Option<String>,
@@ -410,6 +415,130 @@ pub async fn handle_push(client: &NaiClient, args: PushCmdArgs, out: OutputCtx) 
         kernel_type: args.kernel_type.or(inherited_lineage.kernel_type),
         kernel_digest: inherited_lineage.kernel_digest,
     };
+
+    struct SplitStagingGuard(Option<PathBuf>);
+    impl Drop for SplitStagingGuard {
+        fn drop(&mut self) {
+            if let Some(ref dir) = self.0 {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+    let mut split_guard = SplitStagingGuard(None);
+    let (layers, layer_refs) = if let Some(ref raw_limit) = args.max_layer_size {
+        let max_bytes = crate::parse::parse_byte_size(raw_limit)?;
+        if max_bytes < 64 * 1024 * 1024 {
+            bail!(
+                "invalid --max-layer-size '{raw_limit}' ({max_bytes} bytes): must be at least 64M"
+            );
+        }
+        let split_dir = client
+            .data_dir()
+            .join("staging")
+            .join(format!("push-split-{}", uuid::Uuid::new_v4()));
+        let mut created_dir = false;
+        let mut new_layers: Vec<PathBuf> = Vec::new();
+        let mut new_refs: Vec<nai_protocol::LayerRef> = Vec::new();
+
+        if !layer_refs.is_empty() {
+            for (idx, lref) in layer_refs.into_iter().enumerate() {
+                match lref {
+                    nai_protocol::LayerRef::Local {
+                        path,
+                        digest,
+                        size_bytes,
+                    } => {
+                        let actual_len = std::fs::metadata(&path)
+                            .with_context(|| format!("stat local layer {}", path.display()))?
+                            .len();
+                        if actual_len > max_bytes {
+                            if !created_dir {
+                                std::fs::create_dir_all(&split_dir)?;
+                                split_guard.0 = Some(split_dir.clone());
+                                created_dir = true;
+                            }
+                            eprintln!(
+                                "[push] splitting oversized local layer[{idx}] ({:.2} GiB > {:.2} GiB) into disjoint LBA shards...",
+                                actual_len as f64 / (1024.0 * 1024.0 * 1024.0),
+                                max_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                            );
+                            let shards = nai_storage::split_obd_layer_if_needed(
+                                &path,
+                                &split_dir,
+                                &format!("layer-{idx:02}"),
+                                "zstd",
+                                max_bytes,
+                            )?;
+                            for shard in shards {
+                                let sz = std::fs::metadata(&shard)?.len();
+                                eprintln!(
+                                    "[push]   shard {} ({:.2} GiB)",
+                                    shard.file_name().unwrap_or_default().to_string_lossy(),
+                                    sz as f64 / (1024.0 * 1024.0 * 1024.0),
+                                );
+                                new_layers.push(shard.clone());
+                                new_refs.push(nai_protocol::LayerRef::Local {
+                                    path: shard,
+                                    digest: None,
+                                    size_bytes: Some(sz),
+                                });
+                            }
+                        } else {
+                            new_layers.push(path.clone());
+                            new_refs.push(nai_protocol::LayerRef::Local {
+                                path,
+                                digest,
+                                size_bytes,
+                            });
+                        }
+                    }
+                    ext => {
+                        new_refs.push(ext);
+                    }
+                }
+            }
+        } else {
+            for (idx, path) in layers.into_iter().enumerate() {
+                let actual_len = std::fs::metadata(&path)
+                    .with_context(|| format!("stat local layer {}", path.display()))?
+                    .len();
+                if actual_len > max_bytes {
+                    if !created_dir {
+                        std::fs::create_dir_all(&split_dir)?;
+                        split_guard.0 = Some(split_dir.clone());
+                        created_dir = true;
+                    }
+                    eprintln!(
+                        "[push] splitting oversized layer[{idx}] ({:.2} GiB > {:.2} GiB) into disjoint LBA shards...",
+                        actual_len as f64 / (1024.0 * 1024.0 * 1024.0),
+                        max_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                    );
+                    let shards = nai_storage::split_obd_layer_if_needed(
+                        &path,
+                        &split_dir,
+                        &format!("layer-{idx:02}"),
+                        "zstd",
+                        max_bytes,
+                    )?;
+                    for shard in shards {
+                        let sz = std::fs::metadata(&shard)?.len();
+                        eprintln!(
+                            "[push]   shard {} ({:.2} GiB)",
+                            shard.file_name().unwrap_or_default().to_string_lossy(),
+                            sz as f64 / (1024.0 * 1024.0 * 1024.0),
+                        );
+                        new_layers.push(shard);
+                    }
+                } else {
+                    new_layers.push(path);
+                }
+            }
+        }
+        (new_layers, new_refs)
+    } else {
+        (layers, layer_refs)
+    };
+    let _keep_split_staging = &split_guard;
 
     let animate = crate::progress::progress_enabled(&out);
     let bars = std::sync::Arc::new(crate::progress::LayerBars::new(true));
@@ -739,6 +868,7 @@ pub async fn handle(client: &NaiClient, sub: ImageCmd, out: OutputCtx) -> Result
                 password: "nai".to_string(),
                 no_snapshot: false,
                 no_agent: false,
+                max_layer_size: None,
             };
             handle_init(client, init_args, out).await
         }

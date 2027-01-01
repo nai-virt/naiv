@@ -1632,6 +1632,210 @@ pub fn import_raw_to_layer(raw_path: &Path, dest_layer: &Path, compression: &str
     Ok(raw_size)
 }
 
+/// Partition an ordered list of non-overlapping OverlayBD [`SegmentMapping`] entries into
+/// disjoint LBA buckets such that each bucket carries at most `max_uncompressed_bytes` of
+/// backed (non-zeroed) data.
+///
+/// Single mappings larger than `max_uncompressed_bytes` are cleanly split along 512-byte
+/// sector boundaries while preserving `moffset`, `zeroed`, and `tag`.
+fn partition_mappings_by_budget(
+    mappings: &[SegmentMapping],
+    max_uncompressed_bytes: u64,
+) -> Vec<Vec<SegmentMapping>> {
+    let max_sectors = (max_uncompressed_bytes / 512).max(1);
+    let mut buckets: Vec<Vec<SegmentMapping>> = Vec::new();
+    let mut current: Vec<SegmentMapping> = Vec::new();
+    let mut cur_sectors: u64 = 0;
+
+    for m in mappings {
+        if m.zeroed {
+            current.push(*m);
+            continue;
+        }
+        let mut rem = m.segment.length as u64;
+        let mut off = m.segment.offset;
+        let mut moff = m.moffset;
+        while rem > 0 {
+            if cur_sectors >= max_sectors && !current.is_empty() {
+                buckets.push(std::mem::take(&mut current));
+                cur_sectors = 0;
+            }
+            let avail = max_sectors.saturating_sub(cur_sectors).max(1);
+            let step = rem.min(avail).min(Segment::MAX_LENGTH as u64);
+            let sub_moff = if moff == NO_PHYSICAL_OFFSET {
+                NO_PHYSICAL_OFFSET
+            } else {
+                moff
+            };
+            current.push(SegmentMapping::new(
+                off,
+                step as u32,
+                sub_moff,
+                false,
+                m.tag,
+            ));
+            off += step;
+            if moff != NO_PHYSICAL_OFFSET {
+                moff += step;
+            }
+            rem -= step;
+            cur_sectors += step;
+        }
+    }
+    if !current.is_empty() {
+        buckets.push(current);
+    }
+    buckets
+}
+
+/// Split an oversized sealed OverlayBD layer into disjoint LBA shards under `dest_dir` so every
+/// emitted shard's compressed file size is `<= max_layer_bytes`.
+///
+/// Fast path: when `src_layer` is already `<= max_layer_bytes`, returns `vec![src_layer]`
+/// immediately with zero I/O or recompression (leaving all smaller layers such as macOS 26.5
+/// images completely untouched).
+pub fn split_obd_layer_if_needed(
+    src_layer: &Path,
+    dest_dir: &Path,
+    base_name: &str,
+    compression: &str,
+    max_layer_bytes: u64,
+) -> Result<Vec<PathBuf>> {
+    ensure!(
+        max_layer_bytes >= 64 * 1024,
+        "max_layer_bytes ({max_layer_bytes}) must be at least 64 KiB"
+    );
+    let src_len = std::fs::metadata(src_layer)
+        .with_context(|| format!("stat OverlayBD layer {}", src_layer.display()))?
+        .len();
+    if src_len <= max_layer_bytes {
+        return Ok(vec![src_layer.to_path_buf()]);
+    }
+
+    let codec = ObdCompression::parse(compression)?;
+    let ext = match codec {
+        ObdCompression::Zstd => "zstd.obd",
+        ObdCompression::Lz4 => "lz4.obd",
+        ObdCompression::None => "obd",
+    };
+    std::fs::create_dir_all(dest_dir)
+        .with_context(|| format!("create split output dir {}", dest_dir.display()))?;
+
+    let rt_owner = OverlayBdBackend::make_rt(None)?;
+    rt_owner.block_on(async {
+        let ro_file = OverlayBdBackend::open_ro_layer(src_layer).await?;
+        let ro_stack = open_files_ro(&[ro_file])
+            .await
+            .context("open read-only OverlayBD layer for LBA sharding")?;
+        let vsize = ro_stack.size().await?;
+        let src_layers = ro_stack.get_lower_files();
+        let ro_index = ro_stack
+            .index_view()
+            .context("OverlayBD layer missing index view for LBA sharding")?;
+        let all_mappings = ro_index.mappings();
+
+        let total_data_bytes: u64 = all_mappings
+            .iter()
+            .filter(|m| !m.zeroed)
+            .map(|m| (m.segment.length as u64) * 512)
+            .sum();
+        if total_data_bytes == 0 {
+            return Ok(vec![src_layer.to_path_buf()]);
+        }
+
+        // Aim for ~85% of max_layer_bytes per shard so variable compression ratios stay safely under cap.
+        let target_compressed = ((max_layer_bytes as u128 * 85) / 100).max(64 * 1024) as u64;
+        let initial_parts = src_len.div_ceil(target_compressed).max(2);
+        let initial_budget = total_data_bytes.div_ceil(initial_parts).max(512);
+
+        let mut work_queue: std::collections::VecDeque<(Vec<SegmentMapping>, u8)> =
+            partition_mappings_by_budget(all_mappings, initial_budget)
+                .into_iter()
+                .map(|b| (b, 0u8))
+                .collect();
+
+        let mut outputs: Vec<PathBuf> = Vec::new();
+        let mut part_idx: usize = 0;
+
+        while let Some((bucket, depth)) = work_queue.pop_front() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let out_path = dest_dir.join(format!("{base_name}-part{part_idx:02}.{ext}"));
+            let _ = std::fs::remove_file(&out_path);
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&out_path)
+                .with_context(|| format!("create split layer {}", out_path.display()))?;
+
+            let out: Arc<dyn VirtualFile> = Arc::new(LocalFile::open_rw(&out_path, false)?);
+            let commit_args = codec.make_commit_args(out.clone()).await?;
+            if let Err(err) = compact_to(&src_layers, &bucket, vsize, commit_args).await {
+                let _ = std::fs::remove_file(&out_path);
+                return Err(err).context("compact OverlayBD LBA shard");
+            }
+            out.sync().await?;
+            let written_len = std::fs::metadata(&out_path)?.len();
+            if written_len > max_layer_bytes && depth < 4 {
+                let bucket_bytes: u64 = bucket
+                    .iter()
+                    .filter(|m| !m.zeroed)
+                    .map(|m| (m.segment.length as u64) * 512)
+                    .sum();
+                if bucket_bytes > 1024 {
+                    let _ = std::fs::remove_file(&out_path);
+                    let half = (bucket_bytes / 2).max(512);
+                    let sub = partition_mappings_by_budget(&bucket, half);
+                    if sub.len() > 1 {
+                        for sb in sub.into_iter().rev() {
+                            work_queue.push_front((sb, depth + 1));
+                        }
+                        continue;
+                    }
+                }
+            }
+            durable_path(&out_path)?;
+            outputs.push(out_path);
+            part_idx += 1;
+        }
+        sync_dir(dest_dir)?;
+        Ok(outputs)
+    })
+}
+
+/// Import a raw disk image into one or more sealed read-only OverlayBD base layers.
+///
+/// When `max_layer_bytes` is `None` or the resulting layer is `<= max_layer_bytes`, produces a
+/// single layer identical to [`import_raw_to_layer`]. When larger, splits the base layer into
+/// disjoint LBA shards so each emitted blob stays `<= max_layer_bytes`.
+pub fn import_raw_to_layers(
+    raw_path: &Path,
+    dest_dir: &Path,
+    base_name: &str,
+    compression: &str,
+    max_layer_bytes: Option<u64>,
+) -> Result<(u64, Vec<PathBuf>)> {
+    let codec = ObdCompression::parse(compression)?;
+    let ext = match codec {
+        ObdCompression::Zstd => "zstd.obd",
+        ObdCompression::Lz4 => "lz4.obd",
+        ObdCompression::None => "obd",
+    };
+    let single_path = dest_dir.join(format!("{base_name}.{ext}"));
+    let virtual_size = import_raw_to_layer(raw_path, &single_path, compression)?;
+    let Some(limit) = max_layer_bytes else {
+        return Ok((virtual_size, vec![single_path]));
+    };
+    let parts = split_obd_layer_if_needed(&single_path, dest_dir, base_name, compression, limit)?;
+    if parts.len() > 1 || parts.first().map(|p| p != &single_path).unwrap_or(false) {
+        let _ = std::fs::remove_file(&single_path);
+    }
+    Ok((virtual_size, parts))
+}
+
 /// Export an incremental OverlayBD delta layer containing only the block differences
 /// between `base_raw_path` (lower state) and `raw_path` (target upper state).
 ///
@@ -2386,5 +2590,70 @@ mod tests {
             SealResult::Empty
         );
         assert!(!unused.exists());
+    }
+
+    #[test]
+    fn split_obd_layer_if_needed_noop_below_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("small.raw");
+        let mut raw = vec![0u8; 512 * 1024];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = ((i * 31 + 7) & 0xff) as u8;
+        }
+        std::fs::write(&raw_path, &raw).unwrap();
+        let layer = dir.path().join("small.zstd.obd");
+        import_raw_to_layer(&raw_path, &layer, "zstd").unwrap();
+
+        let split_dir = dir.path().join("split");
+        let parts = split_obd_layer_if_needed(&layer, &split_dir, "small", "zstd", 16 * 1024 * 1024)
+            .unwrap();
+        assert_eq!(parts, vec![layer]);
+        assert!(!split_dir.exists(), "fast path must perform zero split I/O");
+    }
+
+    #[test]
+    fn split_obd_layer_if_needed_produces_bit_exact_disjoint_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let cap = 4 * 1024 * 1024usize;
+        let mut raw = vec![0u8; cap];
+        // Deterministic high-entropy PRNG data across two regions separated by a 512 KiB zero hole
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        for (i, b) in raw.iter_mut().enumerate() {
+            if (1536 * 1024..2048 * 1024).contains(&i) {
+                continue; // keep zero hole
+            }
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *b = (state & 0xff) as u8;
+        }
+        let raw_path = dir.path().join("entropy.raw");
+        std::fs::write(&raw_path, &raw).unwrap();
+        let mono_layer = dir.path().join("entropy.zstd.obd");
+        import_raw_to_layer(&raw_path, &mono_layer, "zstd").unwrap();
+        let mono_size = std::fs::metadata(&mono_layer).unwrap().len();
+        assert!(mono_size > 2 * 1024 * 1024, "expected >2 MiB incompressible layer, got {mono_size}");
+
+        let cap_per_shard = 1024 * 1024u64; // 1 MiB max per shard
+        let split_dir = dir.path().join("shards");
+        let parts =
+            split_obd_layer_if_needed(&mono_layer, &split_dir, "entropy", "zstd", cap_per_shard)
+                .unwrap();
+        assert!(parts.len() >= 4, "expected >= 4 shards, got {}", parts.len());
+        for part in &parts {
+            let sz = std::fs::metadata(part).unwrap().len();
+            assert!(
+                sz <= cap_per_shard,
+                "shard {} size {sz} exceeded cap {cap_per_shard}",
+                part.display()
+            );
+        }
+
+        // Re-open all disjoint shards stacked together and verify 100% byte-for-byte equality with raw!
+        let ro = OverlayBdBackend::open_read_only(&parts, 512, None).unwrap();
+        assert_eq!(ro.capacity_bytes(), cap as u64);
+        let mut readback = vec![0u8; cap];
+        ro.read_at(0, &mut readback).unwrap();
+        assert_eq!(readback, raw);
     }
 }

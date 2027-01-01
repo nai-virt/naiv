@@ -99,6 +99,9 @@ pub const HV_SYS_REG_CNTV_CVAL_EL0: u16 = 0xdf1a;
 pub const HV_SYS_REG_SP_EL1: u16 = 0xe208;
 pub const HV_SYS_REG_MDSCR_EL1: u16 = 0x8012;
 pub const HV_SYS_REG_MDCCINT_EL1: u16 = 0x8010;
+pub const HV_SYS_REG_SMPRI_EL1: u16 = 0xc094;
+pub const HV_SYS_REG_SMCR_EL1: u16 = 0xc096;
+pub const HV_SYS_REG_TPIDR2_EL0: u16 = 0xde85;
 
 /// Ordered list of all 10 Pointer Authentication key halves (5 keys).
 pub const PAC_KEY_SYS_REGS: [u16; 10] = [
@@ -156,6 +159,9 @@ pub const SNAPSHOT_SYS_REGS: &[u16] = &[
     HV_SYS_REG_SP_EL1,
     HV_SYS_REG_MDSCR_EL1,
     HV_SYS_REG_MDCCINT_EL1,
+    HV_SYS_REG_SMPRI_EL1,
+    HV_SYS_REG_SMCR_EL1,
+    HV_SYS_REG_TPIDR2_EL0,
 ];
 
 /// `hv_gic_icc_reg_t` (`Hypervisor/hv_gic_types.h`).

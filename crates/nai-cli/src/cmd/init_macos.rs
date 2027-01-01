@@ -1364,9 +1364,28 @@ async fn run_init_inner(
         }
         dyld_uuid = stock_dyld_uuid;
 
-        let obd_path = staging_root.join(format!("macos-{os_version}-{os_build}-base.zstd.obd"));
+        let max_layer_bytes = args
+            .max_layer_size
+            .as_deref()
+            .map(|raw| {
+                let sz = crate::parse::parse_byte_size(raw)?;
+                if sz < 64 * 1024 * 1024 {
+                    anyhow::bail!(
+                        "invalid --max-layer-size '{raw}' ({sz} bytes): must be at least 64M"
+                    );
+                }
+                Ok::<u64, anyhow::Error>(sz)
+            })
+            .transpose()?;
+        let base_stem = format!("macos-{os_version}-{os_build}-base");
         eprintln!("[init] compressing Stock rootfs to OverlayBD Layer 0...");
-        let virtual_size = nai_storage::import_raw_to_layer(&source_raw, &obd_path, "zstd")?;
+        let (virtual_size, base_layer_paths) = if let Some(limit) = max_layer_bytes {
+            nai_storage::import_raw_to_layers(&source_raw, &staging_root, &base_stem, "zstd", Some(limit))?
+        } else {
+            let obd_path = staging_root.join(format!("{base_stem}.zstd.obd"));
+            let vs = nai_storage::import_raw_to_layer(&source_raw, &obd_path, "zstd")?;
+            (vs, vec![obd_path])
+        };
 
         let tags = if args.tags.is_empty() {
             vec![
@@ -1389,10 +1408,31 @@ async fn run_init_inner(
             kernel_digest: resolved_kernel.as_ref().map(|(_, d)| d.clone()),
         };
         let boot_args = Some("serial=3".to_string());
+        let named_layers: Vec<(String, PathBuf)> = if base_layer_paths.len() == 1 {
+            vec![(
+                format!("macos-{os_version}-base.zstd.obd"),
+                base_layer_paths[0].clone(),
+            )]
+        } else {
+            base_layer_paths
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    (
+                        format!("macos-{os_version}-base-part{idx:02}.zstd.obd"),
+                        p.clone(),
+                    )
+                })
+                .collect()
+        };
+        let layer_slices: Vec<(&str, &Path)> = named_layers
+            .iter()
+            .map(|(name, path)| (name.as_str(), path.as_path()))
+            .collect();
         let recs = register_image_tags(
             client,
             &tags,
-            &[(&format!("macos-{os_version}-base.zstd.obd"), &obd_path)],
+            &layer_slices,
             aux_raw.is_file().then_some(aux_raw.as_path()),
             resolved_kernel.as_ref().map(|(p, _)| p.as_path()),
             ecid,
