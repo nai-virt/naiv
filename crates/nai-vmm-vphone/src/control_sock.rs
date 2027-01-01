@@ -159,6 +159,24 @@ fn configure_frame_expiry(state: &Arc<RuntimeState>) -> Option<watch::Sender<usi
     ))
 }
 
+// One display bridge per VMM process. Notifications are hints; each reader
+// still checks `(epoch, frame_seq)` and skips superseded frames.
+static FRAME_READY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+extern "C" fn frame_ready(_: u64, _: u32, _: u32, _: *mut std::ffi::c_void) {
+    FRAME_READY.notify_waiters();
+}
+
+// Keep a steady rate for a continuously updating display. Reset the schedule
+// after missing an entire period to avoid catch-up bursts.
+fn next_display_tick(due: Instant, now: Instant, tick: Duration) -> Instant {
+    if now >= due + tick {
+        now + tick
+    } else {
+        due + tick
+    }
+}
+
 async fn stream_display_subscribe(
     mut lines: tokio::io::Lines<BufReader<tokio::net::unix::OwnedReadHalf>>,
     mut wr: tokio::net::unix::OwnedWriteHalf,
@@ -172,12 +190,12 @@ async fn stream_display_subscribe(
         .unwrap_or(60)
         .clamp(1, 120);
     let tick = Duration::from_nanos(1_000_000_000u64.div_ceil(max_fps));
-    // Pace from the start of each frame, not from the end of the render/write.
-    // Never send a backlog of frames when rendering falls behind.
     let mut ticks = tokio::time::interval_at(Instant::now() + tick, tick);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut last_write = Instant::now();
 
+    let mut pending = None;
+    let mut due = Instant::now() + tick;
     let first = state.current_frame_info();
     let mut last = (first.epoch, first.frame_seq);
     let init = display_frame_json(first, state.screen_scale);
@@ -204,29 +222,60 @@ async fn stream_display_subscribe(
 
     let mut rd_closed = false;
     loop {
-        tokio::select! {
-            _ = ticks.tick() => {
-                if rd_closed && subscriber_disconnected(&wr) {
-                    break;
+        if let Some(changed) = pending.take() {
+            tokio::select! {
+                _ = tokio::time::timeout(Duration::from_millis(180), changed) => {
+                    if rd_closed && subscriber_disconnected(&wr) {
+                        break;
+                    }
+                    if due > Instant::now() {
+                        tokio::time::sleep_until(due).await;
+                    }
+                    pending = Some(FRAME_READY.notified());
+                }
+                res = lines.next_line(), if !rd_closed => {
+                    match res {
+                        Ok(None) | Err(_) => {
+                            if subscriber_disconnected(&wr) {
+                                break;
+                            }
+                            rd_closed = true;
+                        }
+                        Ok(Some(_)) => {}
+                    }
+                    pending = Some(FRAME_READY.notified());
+                    continue;
                 }
             }
-            res = lines.next_line(), if !rd_closed => {
-                match res {
-                    Ok(None) | Err(_) => {
-                        if subscriber_disconnected(&wr) {
-                            break;
-                        }
-                        // Peer half-closed its write side but may still be reading frames.
-                        rd_closed = true;
-                        continue;
+        } else {
+            if last.1 > 0 {
+                if let Some(session) = state.session.lock().as_ref() {
+                    session.watch_frames(frame_ready);
+                    pending = Some(FRAME_READY.notified());
+                }
+            }
+            tokio::select! {
+                _ = ticks.tick() => {
+                    if rd_closed && subscriber_disconnected(&wr) {
+                        break;
                     }
-                    Ok(Some(_)) => continue,
+                }
+                res = lines.next_line(), if !rd_closed => {
+                    match res {
+                        Ok(None) | Err(_) => {
+                            if subscriber_disconnected(&wr) {
+                                break;
+                            }
+                            rd_closed = true;
+                            continue;
+                        }
+                        Ok(Some(_)) => continue,
+                    }
                 }
             }
         }
+        let sampled = Instant::now();
         let fi = state.current_frame_info();
-        // A mode change can replace the ring without advancing the guest frame.
-        // Avoid timestamps and JSON allocation on polls of an unchanged display.
         let key = (fi.epoch, fi.frame_seq);
         if fi.frame_seq == 0 || key == last {
             if last_write.elapsed() >= Duration::from_secs(1) {
@@ -236,6 +285,9 @@ async fn stream_display_subscribe(
                 last_write = Instant::now();
             }
             continue;
+        }
+        if pending.is_some() {
+            due = next_display_tick(due, sampled, tick);
         }
         last_write = Instant::now();
         last = key;
@@ -620,6 +672,37 @@ async fn handle_nai_rpc(state: &Arc<RuntimeState>, req: RpcRequest) -> RpcRespon
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_cadence_absorbs_jitter_and_skips_missed_periods() {
+        let tick = Duration::from_millis(16);
+        let due = Instant::now() + tick;
+        for now in [due - tick / 4, due, due + tick / 3] {
+            assert_eq!(next_display_tick(due, now, tick), due + tick);
+        }
+        for now in [due + tick, due + tick * 12] {
+            assert_eq!(next_display_tick(due, now, tick), now + tick);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_frame_wakes_all_armed_viewers_even_during_a_write() {
+        let first = FRAME_READY.notified();
+        let second = FRAME_READY.notified();
+        frame_ready(7, 360, 640, std::ptr::null_mut());
+        frame_ready(8, 360, 640, std::ptr::null_mut());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            first.await;
+            second.await;
+        })
+        .await
+        .expect("both armed viewers should see the change before their first poll");
+        tokio::select! {
+            biased;
+            _ = FRAME_READY.notified() => panic!("stale notification"),
+            _ = std::future::ready(()) => {}
+        }
+    }
     use tokio::net::UnixStream;
 
     #[tokio::test]
